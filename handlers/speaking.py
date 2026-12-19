@@ -3,7 +3,9 @@ import base64
 import json
 import os
 import re
+import shutil
 import subprocess
+import sys
 from patchright.async_api import Page, Frame, BrowserContext
 from .base import BaseHandler
 
@@ -53,7 +55,7 @@ class SpeakingHandler(BaseHandler):
         return nodes
 
     def _generate_wav(self, text: str) -> str:
-        """Synthesizes text to a 16-bit 16kHz mono WAV file using macOS say command."""
+        """Synthesizes text to a WAV file using an available OS TTS command."""
         wav_path = f"/tmp/efekta_speech_{os.getpid()}.wav"
         clean_text = re.sub(r"[_]+", "", text)
         clean_text = clean_text.replace('"', '').replace('\n', ' ')
@@ -61,18 +63,36 @@ class SpeakingHandler(BaseHandler):
         if not clean_text:
             return ""
 
-        try:
-            subprocess.run([
-                "say", "-v", "Samantha", "-o", wav_path, "--data-format=LEI16@16000", clean_text
-            ], check=True, timeout=8)
-        except Exception:
+        commands = []
+        if sys.platform == "darwin" and shutil.which("say"):
+            commands = [
+                ["say", "-v", "Samantha", "-o", wav_path, "--data-format=LEI16@16000", clean_text],
+                ["say", "-o", wav_path, "--data-format=LEI16@16000", clean_text],
+            ]
+        else:
+            if shutil.which("espeak-ng"):
+                commands.append(["espeak-ng", "-w", wav_path, clean_text])
+            if shutil.which("espeak"):
+                commands.append(["espeak", "-w", wav_path, clean_text])
+            if shutil.which("pico2wave"):
+                commands.append(["pico2wave", "-w", wav_path, clean_text])
+
+        if not commands:
+            print("    [Speaking] Note: No WAV TTS tool found (install 'espeak-ng' or 'espeak' on Linux for audio injection).")
+            return ""
+
+        generated = False
+        for cmd in commands:
             try:
-                subprocess.run([
-                    "say", "-o", wav_path, "--data-format=LEI16@16000", clean_text
-                ], check=True, timeout=8)
-            except Exception as e:
-                print(f"    [Speaking] Note: Failed to generate TTS audio ({e})")
-                return ""
+                subprocess.run(cmd, check=True, timeout=8)
+                generated = True
+                break
+            except Exception:
+                continue
+
+        if not generated:
+            print("    [Speaking] Note: Failed to generate TTS audio.")
+            return ""
 
         if os.path.exists(wav_path):
             with open(wav_path, "rb") as f:
@@ -296,7 +316,7 @@ class SpeakingHandler(BaseHandler):
         return ""
 
     def _speak_phrase_aloud(self, text: str):
-        """Speaks the target phrase aloud using macOS TTS to supply audio to microphone."""
+        """Speaks the target phrase aloud using an available OS TTS command."""
         if not text:
             return
         clean_p = re.sub(r"[_]+", "", text)
@@ -304,9 +324,24 @@ class SpeakingHandler(BaseHandler):
         clean_p = re.sub(r"\s+", " ", clean_p).strip()
         if not clean_p:
             return
-        print(f"  [Speaking] Speaking phrase aloud via TTS: '{clean_p[:50]}'...")
+
+        cmd = None
+        if sys.platform == "darwin" and shutil.which("say"):
+            cmd = ["say", "-v", "Samantha", clean_p]
+        elif shutil.which("spd-say"):
+            cmd = ["spd-say", "-w", clean_p]
+        elif shutil.which("espeak-ng"):
+            cmd = ["espeak-ng", clean_p]
+        elif shutil.which("espeak"):
+            cmd = ["espeak", clean_p]
+
+        if not cmd:
+            print("  [Speaking] Note: No TTS command available to speak phrase aloud.")
+            return
+
+        print(f"  [Speaking] Speaking phrase aloud via TTS ({cmd[0]}): '{clean_p[:50]}'...")
         try:
-            p = subprocess.Popen(["say", "-v", "Samantha", clean_p])
+            p = subprocess.Popen(cmd)
             try:
                 p.wait(timeout=4.0)
             except subprocess.TimeoutExpired:

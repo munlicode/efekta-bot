@@ -1,6 +1,9 @@
 import asyncio
+import glob
 import os
+import shutil
 import subprocess
+import sys
 import time
 import urllib.request
 from patchright.async_api import async_playwright, Page, BrowserContext, TimeoutError
@@ -30,12 +33,51 @@ def is_cdp_ready() -> bool:
     except Exception:
         return False
 
+def _find_chrome_executable() -> str:
+    """Finds the Google Chrome or Chromium executable for the current OS."""
+    if sys.platform == "darwin":
+        candidates = [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        ]
+    elif sys.platform == "win32":
+        candidates = [
+            os.path.expandvars(r"%ProgramFiles%\Google\Chrome\Application\chrome.exe"),
+            os.path.expandvars(r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"),
+            os.path.expandvars(r"%LocalAppData%\Google\Chrome\Application\chrome.exe"),
+        ]
+    else:
+        candidates = []
+
+    for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "brave-browser"):
+        found = shutil.which(name)
+        if found:
+            candidates.append(found)
+
+    candidates.extend([
+        "/usr/bin/google-chrome",
+        "/usr/bin/google-chrome-stable",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "/opt/google/chrome/chrome",
+    ])
+    candidates.extend(sorted(glob.glob(os.path.expanduser("~/.cache/ms-playwright/chromium-*/chrome-linux*/chrome")), reverse=True))
+
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+
+    raise FileNotFoundError(
+        "Could not find Google Chrome or Chromium. Install Chrome or start it manually with --remote-debugging-port=9222."
+    )
+
 def launch_native_chrome():
-    """Launches Google Chrome as a native macOS application process with remote debugging enabled."""
-    print("[*] Launching native Google Chrome instance with your dedicated profile...")
+    """Launches Google Chrome with remote debugging enabled."""
+    chrome_bin = _find_chrome_executable()
+    print(f"[*] Launching native Google Chrome ({chrome_bin}) with your dedicated profile...")
     os.makedirs(PROFILE_DIR, exist_ok=True)
     subprocess.Popen([
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        chrome_bin,
         "--remote-debugging-port=9222",
         f"--user-data-dir={PROFILE_DIR}",
         "--no-first-run",
