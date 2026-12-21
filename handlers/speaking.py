@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from patchright.async_api import Page, Frame, BrowserContext
 from .base import BaseHandler
 
@@ -21,6 +22,7 @@ class SpeakingHandler(BaseHandler):
         self._last_detected_phrase = ""
         self._context_routed = set()
         self._failed_options_by_task = {}
+        self._listened_tasks = set()
 
     def _get_recorder_button(self, target: Page | Frame):
         return target.locator(
@@ -56,7 +58,7 @@ class SpeakingHandler(BaseHandler):
 
     def _generate_wav(self, text: str) -> str:
         """Synthesizes text to a WAV file using an available OS TTS command."""
-        wav_path = f"/tmp/efekta_speech_{os.getpid()}.wav"
+        wav_path = os.path.join(tempfile.gettempdir(), f"efekta_speech_{os.getpid()}.wav")
         clean_text = re.sub(r"[_]+", "", text)
         clean_text = clean_text.replace('"', '').replace('\n', ' ')
         clean_text = re.sub(r"\s+", " ", clean_text).strip()
@@ -69,6 +71,23 @@ class SpeakingHandler(BaseHandler):
                 ["say", "-v", "Samantha", "-o", wav_path, "--data-format=LEI16@16000", clean_text],
                 ["say", "-o", wav_path, "--data-format=LEI16@16000", clean_text],
             ]
+        elif sys.platform == "win32":
+            ps_bin = shutil.which("powershell") or shutil.which("pwsh")
+            if ps_bin:
+                ps_text = clean_text.replace("'", "''")
+                ps_wav = wav_path.replace("'", "''")
+                ps_script = (
+                    "Add-Type -AssemblyName System.Speech; "
+                    "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                    f"$s.SetOutputToWaveFile('{ps_wav}'); "
+                    f"$s.Speak('{ps_text}'); "
+                    "$s.Dispose()"
+                )
+                commands.append([ps_bin, "-NoProfile", "-Command", ps_script])
+            if shutil.which("espeak-ng"):
+                commands.append(["espeak-ng", "-w", wav_path, clean_text])
+            if shutil.which("espeak"):
+                commands.append(["espeak", "-w", wav_path, clean_text])
         else:
             if shutil.which("espeak-ng"):
                 commands.append(["espeak-ng", "-w", wav_path, clean_text])
@@ -328,6 +347,16 @@ class SpeakingHandler(BaseHandler):
         cmd = None
         if sys.platform == "darwin" and shutil.which("say"):
             cmd = ["say", "-v", "Samantha", clean_p]
+        elif sys.platform == "win32" and (shutil.which("powershell") or shutil.which("pwsh")):
+            ps_bin = shutil.which("powershell") or shutil.which("pwsh")
+            ps_text = clean_p.replace("'", "''")
+            ps_script = (
+                "Add-Type -AssemblyName System.Speech; "
+                "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                f"$s.Speak('{ps_text}'); "
+                "$s.Dispose()"
+            )
+            cmd = [ps_bin, "-NoProfile", "-Command", ps_script]
         elif shutil.which("spd-say"):
             cmd = ["spd-say", "-w", clean_p]
         elif shutil.which("espeak-ng"):
@@ -343,7 +372,7 @@ class SpeakingHandler(BaseHandler):
         try:
             p = subprocess.Popen(cmd)
             try:
-                p.wait(timeout=4.0)
+                p.wait(timeout=6.0)
             except subprocess.TimeoutExpired:
                 p.kill()
         except Exception as e:
@@ -378,6 +407,37 @@ class SpeakingHandler(BaseHandler):
 
             await asyncio.sleep(0.3)
         return True
+
+    @staticmethod
+    def _is_last_task_not_alone(task_sig: str) -> bool:
+        """Returns True if task_sig indicates the final task of a lesson with more than 2 tasks (e.g. Task 3 of 3, 3/3)."""
+        if not task_sig:
+            return False
+        m = re.search(r'(?:Task\s*(\d+)\s*of\s*(\d+)|(\d+)\s*/\s*(\d+))', task_sig, re.IGNORECASE)
+        if not m:
+            return False
+        current = int(m.group(1) or m.group(3))
+        total = int(m.group(2) or m.group(4))
+        return total > 2 and current == total
+
+    async def _listen_first_time(self, target: Page | Frame, task_key: str):
+        """Plays video/audio once before speaking on multiple-choice speech tasks."""
+        if task_key in self._listened_tasks:
+            return
+        self._listened_tasks.add(task_key)
+        try:
+            media = target.locator("video, audio").first
+            if await media.count() > 0:
+                is_ended = await media.evaluate("el => el.ended")
+                if not is_ended:
+                    print("  [Speaking] Watching/listening to media for the first time...")
+                    await media.evaluate("el => { el.playbackRate = 4.0; el.play().catch(() => {}); }")
+                    for _ in range(30):
+                        await asyncio.sleep(0.5)
+                        if await media.evaluate("el => el.ended"):
+                            break
+        except Exception:
+            pass
 
     async def handle(self, target: Page | Frame) -> bool:
         # Ensure context routing is attached
@@ -429,32 +489,37 @@ class SpeakingHandler(BaseHandler):
             is_recording = await rec_btn.locator('ef-svg-stop').count() > 0 or "recording" in aria_label or "stop" in aria_label
             has_replay = await target.locator('ef-svg-replay').count() > 0
 
-        # Reset attempts counter if task is fresh / ready to record
-        if "click to record" in aria_label or "record your" in aria_label or (not is_recording and not has_replay and "not quite" not in aria_label and "try again" not in aria_label):
-            if not has_replay and "not quite" not in aria_label and "try again" not in aria_label:
-                if "click to record" in aria_label or "record your" in aria_label:
-                    self._task_attempts[phrase_key] = 0
+        is_mc_speech = await target.locator('ef-multiple-choice-speech-task:visible').count() > 0
+
+        # Reset attempts counter if pure speaking task is fresh / ready to record
+        if not is_mc_speech:
+            if "click to record" in aria_label or "record your" in aria_label or (not is_recording and not has_replay and "not quite" not in aria_label and "try again" not in aria_label):
+                if not has_replay and "not quite" not in aria_label and "try again" not in aria_label:
+                    if "click to record" in aria_label or "record your" in aria_label:
+                        self._task_attempts[phrase_key] = 0
 
         attempts = self._task_attempts.get(phrase_key, 0)
-
-        is_mc_speech = await target.locator('ef-multiple-choice-speech-task:visible').count() > 0
-        mc_options_count = await target.locator('ef-multiple-choice-speech-task-response-option:visible').count()
-        max_attempts = mc_options_count if is_mc_speech and mc_options_count > 0 else 1
+        max_attempts = 4 if is_mc_speech else 1
 
         # 1. Check if the recorder is explicitly evaluated as incorrect
         is_evaluated_incorrect = "not quite right" in aria_label or "try again" in aria_label or has_replay
 
         # 2. Advance via SKIP only if:
-        #    a) pure speaking practice evaluated as incorrect, OR
-        #    b) attempt threshold reached on multiple choice speech task
+        #    a) it is the last task in a multi-task lesson (> 2 tasks), OR
+        #    b) pure speaking practice evaluated as incorrect or attempt threshold reached
+        #    (Multiple-choice speech tasks keep recording until option selection unlocks.)
+        is_last_not_alone = self._is_last_task_not_alone(task_sig)
         should_skip = False
-        if is_evaluated_incorrect and not is_mc_speech:
+        if is_last_not_alone:
             should_skip = True
-        elif attempts >= max_attempts:
+        elif not is_mc_speech and (is_evaluated_incorrect or attempts >= max_attempts):
             should_skip = True
 
         if should_skip and await skip_btn.count() > 0:
-            print(f"  [Speaking] Task evaluated as incorrect or attempt threshold ({attempts}/{max_attempts}) reached. Advancing via SKIP...")
+            if is_last_not_alone:
+                print(f"  [Speaking] Last task in multi-task lesson ({task_sig}). Advancing via SKIP...")
+            else:
+                print(f"  [Speaking] Task evaluated as incorrect or attempt threshold ({attempts}/{max_attempts}) reached. Advancing via SKIP...")
             await self.sleep_delay(0.2, 0.4)
             try:
                 await skip_btn.click(timeout=3000)
@@ -468,10 +533,13 @@ class SpeakingHandler(BaseHandler):
             return True
 
         # 3. Handle active recording in progress (e.g. Efekta auto-started recording)
+        phrase_to_speak = "wrong answer" if is_mc_speech else (detected or self._last_detected_phrase)
         if await rec_btn.count() > 0:
+            if is_mc_speech:
+                await self._listen_first_time(target, phrase_key)
             if is_recording:
                 print("  [Speaking] Recording in progress. Speaking phrase aloud...")
-                self._speak_phrase_aloud(detected or self._last_detected_phrase)
+                self._speak_phrase_aloud(phrase_to_speak)
                 await asyncio.sleep(0.3)
                 stop_btn = self._get_recorder_button(target)
                 if await stop_btn.count() > 0:
@@ -499,7 +567,7 @@ class SpeakingHandler(BaseHandler):
                         pass
 
                 await asyncio.sleep(0.3)
-                self._speak_phrase_aloud(detected or self._last_detected_phrase)
+                self._speak_phrase_aloud(phrase_to_speak)
                 await asyncio.sleep(0.3)
 
                 stop_btn = self._get_recorder_button(target)

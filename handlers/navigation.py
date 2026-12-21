@@ -69,11 +69,17 @@ class NavigationHandler(BaseHandler):
             'button[class*="main-next"]:not([disabled]):not(.mat-mdc-button-disabled):visible, '
             'button.mat-mdc-unelevated-button:not([disabled]):not(.mat-mdc-button-disabled):visible:has-text("Next"), '
             'button.mat-mdc-unelevated-button:not([disabled]):not(.mat-mdc-button-disabled):visible:has-text("Continue"), '
-            'button.mat-mdc-unelevated-button:not([disabled]):not(.mat-mdc-button-disabled):visible:has-text("Finish"), '
+            'button.mat-mdc-unelevated-button:not([disabled]):not(.mat-mdc-button-disabled):visible:text-is("Finish"), '
             'button:not([disabled]):not(.mat-mdc-button-disabled):visible:has-text("Next"), '
             'button:not([disabled]):not(.mat-mdc-button-disabled):visible:has-text("Continue"), '
             'button:not([disabled]):visible:has-text("Back to lesson overview"), '
             'a:visible:has-text("Back to lesson overview"), '
+            'button:not([disabled]):visible:has-text("Back to unit overview"), '
+            'a:visible:has-text("Back to unit overview"), '
+            'button:not([disabled]):visible:has-text("Return to lesson overview"), '
+            'a:visible:has-text("Return to lesson overview"), '
+            'button:not([disabled]):visible:has-text("Return to unit overview"), '
+            'a:visible:has-text("Return to unit overview"), '
             'button:not([disabled]):visible[data-testid*="next" i], '
             'button:not([disabled]):visible[data-testid*="continue" i]'
         ).first
@@ -126,9 +132,9 @@ class NavigationHandler(BaseHandler):
             return True
         if await self._get_next_button(target).count() > 0:
             return True
-        if await self._get_finish_skipped_button(target).count() > 0:
-            return True
         if await self._get_step_button(target).count() > 0:
+            return True
+        if await self._get_finish_skipped_button(target).count() > 0 and await self._get_close_lesson_button(target).count() > 0:
             return True
 
         # Only allow closing lesson if we are on the lesson overview where steps are displayed
@@ -182,43 +188,7 @@ class NavigationHandler(BaseHandler):
             await self.sleep_delay(0.5, 1.0)
             return True
 
-        # 3. Check if the step or activity explicitly failed to reach passing score and needs retry
-        is_step_passed = await target.locator('text=/Step passed!/i').count() > 0
-        is_unpassed = await target.locator('text=/Activity: Not passed|Step not passed/i').count() > 0
-        finish_skipped = self._get_finish_skipped_button(target)
-        if is_unpassed and not is_step_passed and await finish_skipped.count() > 0:
-            self._consecutive_finish_skipped += 1
-            if self._consecutive_finish_skipped > 3:
-                print("  [Navigation] Circuit breaker: 'Finish skipped tasks' clicked repeatedly. Advancing to next activity/step...")
-                incomplete_act = self._get_incomplete_activity_button(target)
-                if await incomplete_act.count() > 0:
-                    await incomplete_act.click(timeout=3000)
-                    await self.sleep_delay(1.0, 1.5)
-                    return True
-                step_btn = self._get_step_button(target)
-                if await step_btn.count() > 0:
-                    await step_btn.click(timeout=3000)
-                    await self.sleep_delay(1.0, 1.5)
-                    return True
-                return False
-
-            txt = (await finish_skipped.inner_text()).strip()
-            print(f"  [Navigation] Activity/Step not passed. Clicking '{txt}' to achieve required passing score...")
-            await self.sleep_delay(0.5, 1.0)
-            try:
-                await finish_skipped.click(timeout=3000)
-            except Exception:
-                try:
-                    await finish_skipped.dispatch_event("click", timeout=3000)
-                except Exception:
-                    pass
-            await self.sleep_delay(1.0, 1.5)
-            self._consecutive_nexts = 0
-            return True
-        else:
-            self._consecutive_finish_skipped = 0
-
-        # 4. Step launcher buttons on lesson overview or step summary (e.g. "Start next step" / "Start step")
+        # 3. Step launcher buttons on lesson overview or step summary (e.g. "Start next step" / "Start step")
         step_btn = self._get_step_button(target)
         if await step_btn.count() > 0:
             aria = await step_btn.get_attribute("aria-label") or "Next step"
@@ -229,7 +199,7 @@ class NavigationHandler(BaseHandler):
             self._consecutive_nexts = 0
             return True
 
-        # 5. Next / Continue button (prioritize moving forward when task/activity is complete)
+        # 4. Next / Continue / Overview button (prioritize moving forward when task/activity is complete)
         next_btn = self._get_next_button(target)
         if await next_btn.count() > 0:
             btn_text = (await next_btn.inner_text()).strip()
@@ -247,7 +217,7 @@ class NavigationHandler(BaseHandler):
             await self.sleep_delay(1.0, 1.5)
             return True
 
-        # 6. Incomplete activity tab inside multi-activity step
+        # 5. Incomplete activity tab inside multi-activity step
         target_url = getattr(target, "url", "")
         if "lesson-player" in target_url:
             incomplete_act = self._get_incomplete_activity_button(target)
@@ -260,20 +230,19 @@ class NavigationHandler(BaseHandler):
                 self._consecutive_nexts = 0
                 return True
 
-        # 7. Fallback Finish skipped tasks / retry (when Next is not available)
+        # 6. End-of-activity summary with skipped tasks -> return to unit/lesson overview instead of retrying skipped tasks
+        finish_skipped = self._get_finish_skipped_button(target)
         if await finish_skipped.count() > 0:
-            txt = (await finish_skipped.inner_text()).strip()
-            print(f"  [Navigation] Clicking '{txt}' to complete required activity...")
-            await self.sleep_delay(0.5, 1.0)
-            try:
-                await finish_skipped.click(timeout=3000)
-            except Exception:
-                await finish_skipped.dispatch_event("click")
-            await self.sleep_delay(1.0, 1.5)
-            self._consecutive_nexts = 0
-            return True
+            close_btn = self._get_close_lesson_button(target)
+            if await close_btn.count() > 0:
+                print("  [Navigation] Skipped tasks summary reached. Returning to unit/lesson overview instead of finishing skipped tasks...")
+                await self.sleep_delay(0.5, 1.0)
+                await close_btn.click()
+                await self.sleep_delay(1.5, 2.5)
+                self._consecutive_nexts = 0
+                return True
 
-        # 8. Lesson overview passed -> close lesson and return to dashboard
+        # 7. Lesson overview passed -> close lesson and return to dashboard
         # Only when on lesson overview (step status elements exist) and all steps are passed
         step_status_els = target.locator('div[role="button"][aria-label*="status"]')
         if await step_status_els.count() > 0:
